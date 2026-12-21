@@ -3,7 +3,7 @@ import { Readable } from "stream";
 import { CacheTapStream } from "../Cache/CacheTapStream";
 import { JSDecryptor } from "../Crypto/JSDecryptor";
 import { StripeDecryptStream } from "../Crypto/StripeDecryptStream";
-import type { DeezerExtractor } from "../DeezerExtractor";
+import type { DeezerExtractor, DeezerUserInfo } from "../DeezerExtractor";
 import { getCrypto } from "./crypto";
 
 export { getCrypto } from "./crypto";
@@ -118,6 +118,100 @@ export async function searchOneTrack(query: string) {
   return trackData;
 }
 
+function describePayload(payload: unknown) {
+  try {
+    const text = JSON.stringify(payload);
+    return text.length > 500 ? `${text.slice(0, 500)}...` : text;
+  } catch {
+    return String(payload);
+  }
+}
+
+interface DeezerSongData {
+  TRACK_TOKEN: string;
+}
+
+async function requestSongData(ext: DeezerExtractor, trackId: string) {
+  const user = ext.userInfo;
+  const trackInfoRes = await ext.fetch(
+    `https://www.deezer.com/ajax/gw-light.php?method=song.getListData&input=3&api_version=1.0&api_token=${encodeURIComponent(user.csrfToken)}`,
+    {
+      method: "POST",
+      headers: {
+        Cookie: `${user.cookie}; arl=${ext.options.arl}`,
+        "User-Agent":
+          "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0",
+        "Content-Type": "application/json",
+        DNT: "1",
+      },
+      body: JSON.stringify({
+        sng_ids: [trackId],
+      }),
+    }
+  );
+
+  const payload = await trackInfoRes.json().catch(() => null);
+  const song = payload?.results?.data?.[0] as DeezerSongData | undefined;
+
+  // When the session's CSRF token expires Deezer answers with
+  // `{ "error": { "VALID_TOKEN_REQUIRED": "Invalid CSRF token" }, "results": {} }`,
+  // so `results.data` is undefined. Surface that instead of a TypeError.
+  if (!song || typeof song.TRACK_TOKEN !== "string")
+    throw new Error(
+      `Unable to get track token from Deezer (session may have expired): ${describePayload(
+        payload
+      )}`
+    );
+
+  return { song, user };
+}
+
+async function requestMediaUrl(user: DeezerUserInfo, trackToken: string) {
+  const streamInfoRes = await fetch("https://media.deezer.com/v1/get_url", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      license_token: user.licenseToken,
+      media: [
+        {
+          type: "FULL",
+          formats: [
+            {
+              cipher: "BF_CBC_STRIPE",
+              format: "FLAC",
+            },
+            {
+              cipher: "BF_CBC_STRIPE",
+              format: "MP3_256",
+            },
+            {
+              cipher: "BF_CBC_STRIPE",
+              format: "MP3_128",
+            },
+            {
+              cipher: "BF_CBC_STRIPE",
+              format: "MP3_MISC",
+            },
+          ],
+        },
+      ],
+      track_tokens: [trackToken],
+    }),
+  });
+
+  const payload = await streamInfoRes.json().catch(() => null);
+  const url = payload?.data?.[0]?.media?.[0]?.sources?.[0]?.url;
+
+  if (typeof url !== "string")
+    throw new Error(
+      `Unable to get media url from Deezer: ${describePayload(payload)}`
+    );
+
+  return url as string;
+}
+
 export async function streamTrack(track: Track, ext: DeezerExtractor) {
   const cache = ext.options.cache;
   const trackId = extractTrackId(track.url);
@@ -158,57 +252,35 @@ export async function streamTrack(track: Track, ext: DeezerExtractor) {
       iter
     );
 
-  const trackInfoRes = await ext.fetch(
-    `https://www.deezer.com/ajax/gw-light.php?method=song.getListData&input=3&api_version=1.0&api_token=${ext.userInfo.csrfToken}`,
-    {
-      method: "POST",
-      headers: {
-        Cookie: `${ext.userInfo.cookie}; arl=${ext.options.arl}`,
-        "User-Agent":
-          "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0",
-        DNT: "1",
-      },
-      body: JSON.stringify({
-        sng_ids: [trackId],
-      }),
+  let trackMediaUrl: string | undefined;
+
+  // The session (CSRF/license tokens) can expire. Refresh once and retry
+  // instead of permanently failing every track after the token dies.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const { song, user } = await requestSongData(ext, trackId);
+      trackMediaUrl = await requestMediaUrl(user, song.TRACK_TOKEN);
+      break;
+    } catch (error) {
+      if (attempt === 1) throw error;
+
+      ext.context.player.debug(
+        `DEEZER SESSION ERROR, REFRESHING USER: ${String(error)}`
+      );
+
+      try {
+        await ext.refreshUser();
+      } catch (refreshError) {
+        ext.context.player.debug(
+          `DEEZER USER REFRESH FAILED: ${String(refreshError)}`
+        );
+        throw error;
+      }
     }
-  );
+  }
 
-  const songInfo = (await trackInfoRes.json()).results.data[0];
-
-  const streamInfoRes = await fetch("https://media.deezer.com/v1/get_url", {
-    method: "POST",
-    body: JSON.stringify({
-      license_token: ext.userInfo.licenseToken,
-      media: [
-        {
-          type: "FULL",
-          formats: [
-            {
-              cipher: "BF_CBC_STRIPE",
-              format: "FLAC",
-            },
-            {
-              cipher: "BF_CBC_STRIPE",
-              format: "MP3_256",
-            },
-            {
-              cipher: "BF_CBC_STRIPE",
-              format: "MP3_128",
-            },
-            {
-              cipher: "BF_CBC_STRIPE",
-              format: "MP3_MISC",
-            },
-          ],
-        },
-      ],
-      track_tokens: [songInfo.TRACK_TOKEN],
-    }),
-  });
-  const streamInfo = await streamInfoRes.json();
-
-  const trackMediaUrl = streamInfo.data[0].media[0].sources[0].url;
+  if (!trackMediaUrl)
+    throw new Error("Unable to resolve Deezer media url for this track");
 
   ext.context.player.debug("DEEZER FOUND MEDIA URL " + trackMediaUrl);
 

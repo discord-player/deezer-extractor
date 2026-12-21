@@ -73,6 +73,24 @@ function parseCookie(obj: Record<string, string>) {
   return str.trim();
 }
 
+/**
+ * Turns a `set-cookie` response into a valid `Cookie` header value.
+ * The raw header also contains attributes (`Domain`, `Path`, `Expires`, ...)
+ * which are not valid cookies and should not be echoed back to Deezer.
+ */
+function readCookies(res: Response) {
+  const headers = res.headers as Headers & { getSetCookie?: () => string[] };
+  const raw =
+    typeof headers.getSetCookie === "function"
+      ? headers.getSetCookie()
+      : (headers.get("set-cookie") || "").split(/,(?=\s*[^;,=\s]+=)/);
+
+  return raw
+    .map((cookie) => cookie.split(";")[0].trim())
+    .filter(Boolean)
+    .join("; ");
+}
+
 async function fetchDeezerUser(ext: DeezerExtractor): Promise<DeezerUserInfo> {
   // extract deezer username
   // dynamically load crypto because some might not want streaming
@@ -83,21 +101,30 @@ async function fetchDeezerUser(ext: DeezerExtractor): Promise<DeezerUserInfo> {
   const usrDataRes = await ext.fetch(deezerUsrDataUrl);
   const usrData = await usrDataRes.json();
 
-  const licenseToken = usrData.results.USER.OPTIONS.license_token;
+  const results = usrData?.results;
+  const licenseToken = results?.USER?.OPTIONS?.license_token;
   if (typeof licenseToken !== "string")
     throw new Error("Unable to get licenseToken");
 
-  const csrfToken = usrData.results.checkForm;
+  const csrfToken = results?.checkForm;
   if (typeof csrfToken !== "string")
     throw new Error(
       "Unable to get csrf token which is required for decryption"
     );
 
+  // USER_ID 0 means Deezer gave us an anonymous session (invalid/expired arl).
+  // That session can still return tokens, but they can't stream full tracks.
+  const userId = Number(results?.USER?.USER_ID);
+  if (!Number.isFinite(userId) || userId <= 0)
+    throw new Error(
+      "Deezer session is not authenticated. Check that your arl is still valid."
+    );
+
   return {
-    cookie: usrDataRes.headers.get("set-cookie")!,
+    cookie: readCookies(usrDataRes),
     licenseToken,
     csrfToken,
-    mediaUrl: usrData.results.URL_MEDIA || "https://media.deezer.com",
+    mediaUrl: results.URL_MEDIA || "https://media.deezer.com",
   };
 }
 
@@ -107,6 +134,8 @@ export class DeezerExtractor extends BaseExtractor<DeezerExtractorOptions> {
   userInfo!: DeezerUserInfo;
   /* tslint:disable-next-line */
   __interval?: ReturnType<typeof setInterval>;
+  /* tslint:disable-next-line */
+  __refreshPromise?: Promise<DeezerUserInfo>;
 
   async fetch(
     input: Parameters<typeof fetch>[0],
@@ -126,12 +155,31 @@ export class DeezerExtractor extends BaseExtractor<DeezerExtractorOptions> {
     return fetch(input, options);
   }
 
+  /**
+   * Fetches and stores a new Deezer session. Concurrent callers share the
+   * same in-flight request so a burst of expired tokens only refreshes once.
+   */
+  async refreshUser(): Promise<DeezerUserInfo> {
+    if (!this.__refreshPromise) {
+      this.__refreshPromise = fetchDeezerUser(this)
+        .then((info) => {
+          this.userInfo = info;
+          return info;
+        })
+        .finally(() => {
+          this.__refreshPromise = undefined;
+        });
+    }
+
+    return this.__refreshPromise;
+  }
+
   async activate(): Promise<void> {
     this.protocols = ["deezer"];
     if (!this.options.decryptionKey)
       process.emitWarning(Warnings.MissingDecryption);
     else {
-      this.userInfo = await fetchDeezerUser(this);
+      await this.refreshUser();
 
       this.context.player.debug(
         "USER INFO EXT: " + JSON.stringify(this.userInfo)
@@ -144,21 +192,21 @@ export class DeezerExtractor extends BaseExtractor<DeezerExtractorOptions> {
 
     this.__interval = setInterval(async () => {
       try {
-        this.userInfo = await fetchDeezerUser(this);
+        await this.refreshUser();
       } catch {
         this.context.player.debug(
           "[DEEZER_EXTRACTOR_ERR]: Unable to fetch user information from Deezer. Retrying in 3 seconds ..."
         );
         await setTimeout(3000 /* 3 seconds */);
         try {
-          this.userInfo = await fetchDeezerUser(this);
+          await this.refreshUser();
         } catch (err) {
           this.context.player.debug(
             "[DEEZER_EXTRACTOR_ERR]: Retry failed. Using old user ..."
           );
         }
       }
-    }, this.options.reloadUserInterval || 8.64e7 /* one day */).unref();
+    }, this.options.reloadUserInterval || 4.32e7 /* 12 hours */).unref();
   }
 
   async deactivate() {
